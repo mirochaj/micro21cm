@@ -825,6 +825,103 @@ class BubbleModel(object):
 
         return P2
 
+    def _get_overlap_weights(self, z, Q=0.0, R=5., sigma=1, gamma=0.,
+        alpha=0.):
+        """
+        Distribution and integration variable shared by the P1 and P2 terms.
+
+        Returns (dist, scale, logx): integrands are dist * (...) * scale,
+        integrated over logx, as in `get_P1` and `get_P2`.
+        """
+        if self.normalize_via_bmf:
+            bmf = self.get_bmf(z, Q=Q, R=R, sigma=sigma, gamma=gamma,
+                alpha=alpha)
+            tab_M = self.get_bubble_masses(z=z, Q=Q, R=R, sigma=sigma,
+                gamma=gamma, alpha=alpha)
+            return bmf, tab_M, np.log(tab_M)
+
+        bsd = self.get_bsd(z=z, Q=Q, R=R, sigma=sigma, gamma=gamma,
+            alpha=alpha)
+        return bsd, self.tab_R, np.log(self.tab_R)
+
+    @property
+    def tab_Vex_2d(self):
+        """
+        Excluded volume tab_V - tab_Vo_2d (row i: separation d = tab_R[i]).
+        """
+        if not hasattr(self, '_tab_Vex_2d_'):
+            self._tab_Vex_2d_ = self.tab_V - self.tab_Vo_2d
+        return self._tab_Vex_2d_
+
+    @staticmethod
+    def _trapz_weights(x):
+        """
+        Weights w such that np.trapz(y, x=x) == np.dot(y, w) (up to rounding).
+        """
+        dx = np.diff(x)
+        w = np.zeros_like(x)
+        w[:-1] += 0.5 * dx
+        w[1:] += 0.5 * dx
+        return w
+
+    def _get_P1_all(self, z, Q=0.0, R=5., sigma=1, gamma=0., alpha=0.0,
+        exclusion=0):
+        """
+        Compute the 1 bubble term for every separation d in self.tab_R.
+
+        Equivalent to [get_P1(z, d, ...) for d in self.tab_R], with the
+        loop over separations done as array operations.
+        """
+
+        if Q == 1:
+            return np.ones_like(self.tab_R)
+
+        if self.bubbles_model != 'fzh04':
+            raise NotImplementedError("Only the 'fzh04' bubbles_model is supported.")
+
+        dist, scale, logx = self._get_overlap_weights(z, Q=Q, R=R,
+            sigma=sigma, gamma=gamma, alpha=alpha)
+        # trapz over bubble sizes for every separation at once, as one
+        # matrix-vector product with the (constant) overlap-volume table
+        weights = dist * scale * self._trapz_weights(logx)
+
+        if exclusion:
+            integ = self.tab_Vex_2d @ weights
+        else:
+            integ = self.tab_Vo_2d @ weights
+
+        return 1. - np.exp(-integ)
+
+    def _get_P2_all(self, z, Q=0.0, R=5., sigma=1, gamma=0., alpha=0.,
+        xi_bb=None):
+        """
+        Compute the 2 bubble term for every separation d in self.tab_R.
+
+        Equivalent to [get_P2(z, d, ..., xi_bb=xi_bb[i]) for i, d in
+        enumerate(self.tab_R)], with the loop done as array operations.
+        """
+
+        if Q == 1:
+            return np.zeros_like(self.tab_R)
+
+        if self.bubbles_model != 'fzh04':
+            raise NotImplementedError("Only the 'fzh04' bubbles_model is supported.")
+
+        if xi_bb is None:
+            xi_bb = np.zeros_like(self.tab_R)
+
+        dist, scale, logx = self._get_overlap_weights(z, Q=Q, R=R,
+            sigma=sigma, gamma=gamma, alpha=alpha)
+        weights = dist * scale * self._trapz_weights(logx)
+
+        integ1 = self.tab_Vex_2d @ weights
+        if np.any(xi_bb):
+            integ2 = (self.tab_Vex_2d * (1. + xi_bb[:,None])) @ weights
+        else:
+            integ2 = integ1
+
+        return (1. - np.exp(-integ1)) * (1. - np.exp(-integ2))
+
     def get_PN(self, z, d, Q=0.0, R=5., sigma=1, gamma=0., alpha=0.,
         xi_bb=0., N=1): # pragma: no cover
         """
@@ -869,11 +966,13 @@ class BubbleModel(object):
                 PATH, np.log10(self.Rmin), np.log10(self.Rmax), self.NR)
 
             if not os.path.exists('{}'.format(fn)):
-                self._tab_Vo_2d_ = np.zeros([self.NR, self.NR])
-                for i, d in enumerate(self.tab_R):
-                    tab_d = [self.get_overlap_vol(d, R) \
-                            for j, R in enumerate(self.tab_R)]
-                    self._tab_Vo_2d_[i,:] = np.array(tab_d)
+                # Row i: overlap volumes for separation d = tab_R[i] and every
+                # bubble size R in tab_R (same arithmetic as get_overlap_vol).
+                d = self.tab_R[:,None]
+                R = self.tab_R[None,:]
+                Vo = (4. * np.pi / 3.) * R**3 - np.pi * d * (R**2 - d**2 / 12.)
+                Vo[np.broadcast_to(d >= 2 * R, Vo.shape)] = 0
+                self._tab_Vo_2d_ = Vo
 
             else:
                 with h5py.File(fn, 'r') as f:
@@ -1023,16 +1122,12 @@ class BubbleModel(object):
         #    # Assumes it's the same for all bubbles
         #    assert xi_bb.size == self.tab_R.size
 
-        P1 = np.zeros_like(self.tab_R)
-        P2 = np.zeros_like(self.tab_R)
-        P12 = np.zeros_like(self.tab_R)
-        P22 = np.zeros_like(self.tab_R)
-        for i, RR in enumerate(self.tab_R):
-            pb.update(i)
-            P1[i] = self.get_P1(z, RR, Q=Q, R=R, sigma=sigma,
-                alpha=alpha, gamma=gamma)
-            P2[i] = self.get_P2(z, RR, Q=Q, R=R, sigma=sigma,
-                alpha=alpha, gamma=gamma, xi_bb=xi_bb[i])
+        # One- and two-bubble terms for every separation d in self.tab_R
+        # at once (previously a Python loop over get_P1 and get_P2).
+        P1 = self._get_P1_all(z, Q=Q, R=R, sigma=sigma, alpha=alpha,
+            gamma=gamma)
+        P2 = self._get_P2_all(z, Q=Q, R=R, sigma=sigma, alpha=alpha,
+            gamma=gamma, xi_bb=xi_bb)
 
         pb.finish()
 
@@ -1052,9 +1147,12 @@ class BubbleModel(object):
         if Q == 1:
             return np.zeros_like(self.tab_R)
 
-        Pbn = [self.get_Pbn(z, dd, Q=Q, R=R, sigma=sigma, gamma=gamma,
-            alpha=alpha, exclusion=1) for dd in self.tab_R]
-        return np.array(Pbn)
+        # Same as [get_Pbn(z, d, ...) for d in self.tab_R], vectorized.
+        P1 = self._get_P1_all(z, Q=Q, R=R, sigma=sigma, gamma=gamma,
+            alpha=alpha, exclusion=0)
+        P1e = self._get_P1_all(z, Q=Q, R=R, sigma=sigma, gamma=gamma,
+            alpha=alpha, exclusion=1)
+        return P1e * (1 - P1e) * (1 - P1)
 
     def get_Pbn(self, z, d, Q=0.0, R=5., sigma=1, gamma=0., alpha=0.,
         **_kw_):
